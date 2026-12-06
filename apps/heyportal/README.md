@@ -292,7 +292,7 @@ adb logcat -s HeyPortal_Binder HeyPortal_Daemon WakeWordManager
 | versions | v1.1.0 = token auth · v1.2.0 = chime + wake display, `WakeReceiver`, `linkToDeath`, 60 s watchdog · v1.3.0 = 15 s Assistant auto-dismiss (`FgTracker`, TTS-aware, touch-reset, safe `BACK`) · v1.5.0+ = Binder power profiles (`NORMAL` / `DEEP_SLEEP` / `DEEP_SLEEP_ASSIST`) · **v1.5.2** = asymmetric hysteresis + `--test` self-check |
 | dashboard | `● ACTIVE · LISTENING (HEY_PORTAL_FB)`, daemon `UID 0 (PID …) · Auth OK` |
 | detections | 12 real detections of `HEY_PORTAL_FB`, confidence 0.995–1.000 |
-| build output | `heyportal.apk` = `d68f04a4fc338ed4`, 198.002 B (`versionCode=11`, v1.5.2) |
+| build output | `heyportal.apk` = `9c8ac7c3561202c8`, 198.002 B (`versionCode=11`, v1.5.2) |
 | auto-dismiss | armed 08:47:31.452 → fired 08:47:46.481 (**15,03 s**), `stillAssistant=true`, `BACK` only if the Assistant is foreground |
 | detections | 18+ accumulated, confidence 0.974–1.000 |
 | power | verified live: screen off → `bigMax=0 f=806400 littleCur=1036800`; load 30 s → `ASSIST bigMax=1 f=1344000`; wake → `bigMax=4 min_cpus=0 f=2304000` |

@@ -291,14 +291,18 @@ public final class PowerPerfHelper {
     }
 
     /**
-     * Standalone self-test invocable via app_process from adb shell (uid 2000):
+     * Standalone active self-test invocable via app_process from adb shell (uid 2000):
      *   CLASSPATH=<apk> app_process /system/bin dev.portal.heyportal.binder.PowerPerfHelper --test
+     *
+     * NOTE: Mutates active vendor.perfservice state (cycles SLEEP -> ASSIST -> NORMAL and
+     * leaves NORMAL applied; NOT a passive read-only check).
      */
     public static void main(String[] args) {
         if (args == null || args.length == 0 || !"--test".equals(args[0])) {
-            System.out.println("Usage: PowerPerfHelper --test");
+            System.out.println("Usage: PowerPerfHelper --test  (active test: cycles SLEEP -> ASSIST -> NORMAL)");
             return;
         }
+        System.out.println("NOTE: Active test — mutates perfservice state and ends in NORMAL.");
         System.out.println("BEFORE: isInteractive=" + isInteractive() + " " + readbackSummary());
         int hSleep = acquireBundle(8000, BUNDLE_DEEP_SLEEP, false);
         try { Thread.sleep(1000); } catch (InterruptedException ignored) {}

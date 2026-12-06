@@ -243,7 +243,7 @@ public final class RootDaemon {
                 }
 
                 int expectedBigMax = deepSleepAssist ? 1 : 0;
-                if (verifyNormalFloor && PowerPerfHelper.readBigMaxCpus() != expectedBigMax) {
+                if (PowerPerfHelper.readBigMaxCpus() != expectedBigMax) {
                     applyDeepSleepLocked("reassert_sleep", deepSleepAssist);
                 }
             }
