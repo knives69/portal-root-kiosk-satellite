@@ -38,7 +38,10 @@ public class WakeReceiver extends BroadcastReceiver {
             playChime(context);
         }
 
-        // Arm Assistant auto-dismissal tracking for this session
+        // Ensure accessibility service stays enabled and arm Assistant auto-dismissal
+        if (!FgTracker.isConnected()) {
+            FgTracker.ensureAccessibilityEnabled(context);
+        }
         FgTracker.onNewVoiceInvocation();
         FgTracker.scheduleAutoDismiss();
 

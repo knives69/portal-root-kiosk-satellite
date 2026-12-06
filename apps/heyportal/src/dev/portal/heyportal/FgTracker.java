@@ -1,8 +1,12 @@
 package dev.portal.heyportal;
 
 import android.accessibilityservice.AccessibilityService;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.AudioPlaybackConfiguration;
 import android.os.Build;
@@ -12,20 +16,30 @@ import android.provider.Settings;
 import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+
 import java.lang.reflect.Method;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
- * FgTracker — Tracks foreground windows, yields/monitors speech dictation,
- * and auto-dismisses Assistant overlays after an idle timeout (Nest Hub style 15s).
- * Ported directly from dev.nuc.okgoogle for identical smart-display behavior.
+ * FgTracker — Tracks Google Assistant overlay state and auto-dismisses it after 15s idle
+ * (Nest Hub style), with minimal IPC overhead when other apps are in foreground.
+ *
+ * Optimizations in v1.4.0:
+ *   - Recycles every AccessibilityNodeInfo to prevent IPC/pool leaks in 24/7 operation.
+ *   - Fast-path ignores clicks and skips getRootInActiveWindow() when Assistant is not active.
+ *   - Uses public AudioAttributes (USAGE_ASSISTANT / USAGE_ASSISTANCE_ACCESSIBILITY) in
+ *     isAssistantSpeaking() so background media (SmartTube/Spotify) never delays auto-dismiss.
  */
 public class FgTracker extends AccessibilityService {
     private static final String TAG = "HeyPortal_Fg";
     private static final String GSA = "com.google.android.googlequicksearchbox";
     public static final String PREFS_NAME = "heyportal_prefs";
     public static final String PREF_AUTO_DISMISS = "auto_dismiss";
-    private static final long AUTO_DISMISS_DELAY_MS = 15000; // 15 seconds idle timeout (Google Nest Hub standard)
+    private static final long AUTO_DISMISS_DELAY_MS = 15000L;
+    private static final long SPEECH_POSTPONE_MS = 5000L;
+    private static final int MAX_SPEECH_POSTPONES = 4;
 
     static volatile FgTracker instance;
     static volatile String foregroundPackage = "";
@@ -37,12 +51,14 @@ public class FgTracker extends AccessibilityService {
     private static volatile boolean wasSpeaking = false;
 
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private static final Runnable autoDismissRunnable = new Runnable() {
-        @Override
-        public void run() {
-            triggerAutoDismiss();
-        }
-    };
+    private static final Runnable autoDismissRunnable = FgTracker::triggerAutoDismiss;
+    private static final ExecutorService powerHintExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "heyportal-screen-hint");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private BroadcastReceiver screenReceiver;
 
     public static boolean isConnected() {
         return instance != null;
@@ -77,14 +93,53 @@ public class FgTracker extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
+        registerScreenReceiver();
         Log.i(TAG, "FgTracker accessibility service connected");
     }
 
     @Override
     public void onDestroy() {
         cancelAutoDismiss();
+        unregisterScreenReceiver();
         instance = null;
         super.onDestroy();
+    }
+
+    private void registerScreenReceiver() {
+        if (screenReceiver != null) return;
+        screenReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null) return;
+                String action = intent.getAction();
+                final String cmd;
+                if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                    cmd = "POWER_STATE:ON";
+                } else if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                    cmd = "POWER_STATE:OFF";
+                } else {
+                    return;
+                }
+                final Context appCtx = context.getApplicationContext();
+                powerHintExecutor.execute(() -> DaemonClient.sendCommand(appCtx, cmd));
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        try {
+            registerReceiver(screenReceiver, filter);
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to register screen state receiver", t);
+        }
+    }
+
+    private void unregisterScreenReceiver() {
+        if (screenReceiver == null) return;
+        try {
+            unregisterReceiver(screenReceiver);
+        } catch (Throwable ignored) {}
+        screenReceiver = null;
     }
 
     @Override
@@ -94,36 +149,78 @@ public class FgTracker extends AccessibilityService {
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null) return;
         int type = event.getEventType();
-        CharSequence pkg = event.getPackageName();
-        CharSequence cls = event.getClassName();
 
-        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || type == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
-            if (pkg != null) foregroundPackage = pkg.toString();
-            if (cls != null) foregroundClass = cls.toString();
-            updateState();
-        } else if (type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
-            // User intentionally clicked a button or card: reset the timer
-            resetAutoDismissTimer();
+        if (type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            // Fast-path: ignore clicks in all non-Assistant apps.
+            if (GSA.equalsIgnoreCase(foregroundPackage) && autoDismissScheduled) {
+                resetAutoDismissTimer();
+            }
+            return;
+        }
+
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                && type != AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            return;
+        }
+
+        CharSequence pkgCs = event.getPackageName();
+        CharSequence clsCs = event.getClassName();
+        String eventPkg = pkgCs != null ? pkgCs.toString() : null;
+        String eventCls = clsCs != null ? clsCs.toString() : null;
+
+        boolean wasTrackingGsa = GSA.equalsIgnoreCase(foregroundPackage)
+                || autoDismissScheduled
+                || voiceInputActive;
+
+        if (eventPkg != null) {
+            if (!eventPkg.equals(foregroundPackage) && eventCls == null) {
+                foregroundClass = "";
+            }
+            foregroundPackage = eventPkg;
+        }
+        if (eventCls != null) {
+            foregroundClass = eventCls;
+        }
+
+        // Fast-path: if neither previous nor current window involves GSA and pkg is known,
+        // skip the expensive getRootInActiveWindow() IPC call.
+        boolean involvesGsa = GSA.equalsIgnoreCase(foregroundPackage) || wasTrackingGsa || eventPkg == null;
+        if (!involvesGsa) {
+            return;
+        }
+
+        updateState();
+    }
+
+    private static void refreshForegroundPackageFromRoot() {
+        FgTracker svc = instance;
+        if (svc == null) return;
+        AccessibilityNodeInfo root = null;
+        try {
+            root = svc.getRootInActiveWindow();
+            if (root != null && root.getPackageName() != null) {
+                String rootPkg = root.getPackageName().toString();
+                if (!rootPkg.equals(foregroundPackage)) {
+                    foregroundPackage = rootPkg;
+                    foregroundClass = "";
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (root != null) {
+                try { root.recycle(); } catch (Throwable ignored) {}
+            }
         }
     }
 
     private static void updateState() {
-        if (instance != null) {
-            try {
-                AccessibilityNodeInfo root = instance.getRootInActiveWindow();
-                if (root != null && root.getPackageName() != null) {
-                    foregroundPackage = root.getPackageName().toString();
-                }
-            } catch (Throwable ignored) { }
-        }
+        refreshForegroundPackageFromRoot();
 
         boolean isVoice = checkIsVoice(foregroundPackage, foregroundClass);
         if (isVoice != voiceInputActive) {
             voiceInputActive = isVoice;
             Log.i(TAG, "voiceInputActive=" + voiceInputActive + " (pkg=" + foregroundPackage + " cls=" + foregroundClass + ")");
             if (!voiceInputActive && GSA.equalsIgnoreCase(foregroundPackage)) {
-                // Speech recognition completed and Assistant result/suggestions card is displayed:
-                // reset the 15s timer so the user has the full window to read and interact.
                 resetAutoDismissTimer();
             }
         }
@@ -140,9 +237,7 @@ public class FgTracker extends AccessibilityService {
 
     private static void checkAssistantOverlayState() {
         if (instance == null) return;
-        boolean isAssistantOverlay = GSA.equalsIgnoreCase(foregroundPackage);
-
-        if (isAssistantOverlay) {
+        if (GSA.equalsIgnoreCase(foregroundPackage)) {
             scheduleAutoDismiss();
         } else {
             dismissedForCurrentSession = false;
@@ -164,17 +259,11 @@ public class FgTracker extends AccessibilityService {
     }
 
     public static void scheduleAutoDismiss() {
-        if (instance == null) return;
-        if (dismissedForCurrentSession) {
-            return; // Already fired BACK once this turn; do not re-arm and close foreground apps
-        }
-        SharedPreferences sp = instance.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        boolean enabled = sp.getBoolean(PREF_AUTO_DISMISS, true);
-        if (!enabled) return;
+        FgTracker svc = instance;
+        if (svc == null || dismissedForCurrentSession || autoDismissScheduled) return;
 
-        if (autoDismissScheduled) {
-            return; // Already armed! Do not reset countdown on background polling or subtle UI animations
-        }
+        SharedPreferences sp = svc.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        if (!sp.getBoolean(PREF_AUTO_DISMISS, true)) return;
 
         autoDismissScheduled = true;
         Log.i(TAG, "scheduleAutoDismiss: armed for " + AUTO_DISMISS_DELAY_MS + "ms");
@@ -190,118 +279,121 @@ public class FgTracker extends AccessibilityService {
         }
     }
 
+    /**
+     * Checks whether Google Assistant is actively speaking a TTS reply,
+     * without being fooled by background media (SmartTube / Spotify).
+     */
     private static boolean isAssistantSpeaking() {
-        if (instance == null) return false;
-        AudioManager am = (AudioManager) instance.getSystemService(Context.AUDIO_SERVICE);
+        FgTracker svc = instance;
+        if (svc == null) return false;
+        AudioManager am = (AudioManager) svc.getSystemService(Context.AUDIO_SERVICE);
         if (am == null) return false;
 
-        boolean gsaTrackFound = false;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
                 List<AudioPlaybackConfiguration> configs = am.getActivePlaybackConfigurations();
-                if (configs != null && !configs.isEmpty()) {
-                    int gsaUid = -1;
-                    try {
-                        gsaUid = instance.getPackageManager().getPackageUid(GSA, 0);
-                    } catch (Throwable ignored) { }
+                if (configs == null || configs.isEmpty()) {
+                    return false;
+                }
 
-                    if (gsaUid != -1) {
-                        for (AudioPlaybackConfiguration cfg : configs) {
-                            try {
-                                Method getClientUid = cfg.getClass().getDeclaredMethod("getClientUid");
-                                Method getPlayerState = cfg.getClass().getDeclaredMethod("getPlayerState");
-                                getClientUid.setAccessible(true);
-                                getPlayerState.setAccessible(true);
-                                Object uidObj = getClientUid.invoke(cfg);
-                                Object stateObj = getPlayerState.invoke(cfg);
-                                if (uidObj instanceof Integer && ((Integer) uidObj) == gsaUid) {
-                                    gsaTrackFound = true;
-                                    if (stateObj instanceof Integer && ((Integer) stateObj) == 2) {
-                                        return true; // GSA actively playing audio
-                                    }
-                                }
-                            } catch (Throwable ignored) { }
+                int gsaUid = -1;
+                try {
+                    gsaUid = svc.getPackageManager().getPackageUid(GSA, 0);
+                } catch (Throwable ignored) {}
+
+                for (AudioPlaybackConfiguration cfg : configs) {
+                    // 1. Public API check: assistant / accessibility speech usage.
+                    AudioAttributes attrs = cfg.getAudioAttributes();
+                    boolean isAssistantUsage = attrs != null && (
+                            attrs.getUsage() == AudioAttributes.USAGE_ASSISTANT
+                                    || attrs.getUsage() == AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY
+                    );
+
+                    // 2. Optional hidden-API check for exact GSA UID + PLAYING state (2).
+                    int state = -1;
+                    boolean isGsaUid = false;
+                    try {
+                        Method getPlayerState = cfg.getClass().getDeclaredMethod("getPlayerState");
+                        getPlayerState.setAccessible(true);
+                        Object stObj = getPlayerState.invoke(cfg);
+                        if (stObj instanceof Integer) {
+                            state = (Integer) stObj;
                         }
+                        if (gsaUid != -1) {
+                            Method getClientUid = cfg.getClass().getDeclaredMethod("getClientUid");
+                            getClientUid.setAccessible(true);
+                            Object uidObj = getClientUid.invoke(cfg);
+                            isGsaUid = (uidObj instanceof Integer && ((Integer) uidObj) == gsaUid);
+                        }
+                    } catch (Throwable ignored) {}
+
+                    if (isGsaUid && state == 2) {
+                        return true;
+                    }
+                    if (isAssistantUsage && (state == -1 || state == 2)) {
+                        return true;
                     }
                 }
-            } catch (Throwable ignored) { }
+                return false;
+            } catch (Throwable ignored) {}
         }
-
-        // If reflection confirmed GSA has tracks registered and none is in PLAYING state, GSA is not speaking
-        if (gsaTrackFound) return false;
-
-        // Fallback: check isMusicActive() (capped at 4 cycles in triggerAutoDismiss to prevent Spotify hangs)
-        return am.isMusicActive();
+        return false;
     }
 
     private static void triggerAutoDismiss() {
         autoDismissScheduled = false;
-        if (instance == null) return;
+        FgTracker svc = instance;
+        if (svc == null) return;
 
-        try {
-            AccessibilityNodeInfo root = instance.getRootInActiveWindow();
-            if (root != null && root.getPackageName() != null) {
-                foregroundPackage = root.getPackageName().toString();
-            }
-        } catch (Throwable ignored) { }
+        refreshForegroundPackageFromRoot();
 
         boolean stillAssistant = GSA.equalsIgnoreCase(foregroundPackage);
         Log.i(TAG, "triggerAutoDismiss fired! pkg=" + foregroundPackage + " stillAssistant=" + stillAssistant);
 
-        if (stillAssistant) {
-            if (voiceInputActive) {
-                Log.i(TAG, "triggerAutoDismiss: voiceInputActive=true, postponing 5s");
-                autoDismissScheduled = true;
-                mainHandler.postDelayed(autoDismissRunnable, 5000);
-                return;
-            }
-
-            // Check if Assistant is actively speaking a spoken reply (news, recipe, TTS)
-            if (isAssistantSpeaking() && speechPostponeCount < 4) {
-                speechPostponeCount++;
-                wasSpeaking = true;
-                Log.i(TAG, "triggerAutoDismiss: assistant still speaking (TTS active), postponing 5s (count="
-                        + speechPostponeCount + "/4)");
-                autoDismissScheduled = true;
-                mainHandler.postDelayed(autoDismissRunnable, 5000);
-                return;
-            }
-
-            // If assistant just finished speaking a long response, grant the full 15s reading window
-            if (wasSpeaking) {
-                wasSpeaking = false;
-                Log.i(TAG, "triggerAutoDismiss: assistant finished speaking, granting 15s reading window");
-                autoDismissScheduled = true;
-                mainHandler.postDelayed(autoDismissRunnable, AUTO_DISMISS_DELAY_MS);
-                return;
-            }
-
-            dismissedForCurrentSession = true;
-            Log.i(TAG, "Assistant card idle timeout (15s) reached: auto-dismissing via BACK");
-            instance.performGlobalAction(GLOBAL_ACTION_BACK);
-
-            mainHandler.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    if (instance != null) {
-                        try {
-                            AccessibilityNodeInfo r = instance.getRootInActiveWindow();
-                            if (r != null && r.getPackageName() != null) {
-                                foregroundPackage = r.getPackageName().toString();
-                            }
-                        } catch (Throwable ignored) { }
-
-                        if (GSA.equalsIgnoreCase(foregroundPackage)) {
-                            Log.i(TAG, "Assistant still visible after 1st BACK, sending secondary BACK");
-                            instance.performGlobalAction(GLOBAL_ACTION_BACK);
-                        }
-                    }
-                }
-            }, 500);
-        } else {
+        if (!stillAssistant) {
             dismissedForCurrentSession = true;
             Log.i(TAG, "triggerAutoDismiss skipped: foreground is not Assistant (" + foregroundPackage + ")");
+            return;
         }
+
+        if (voiceInputActive) {
+            Log.i(TAG, "triggerAutoDismiss: voiceInputActive=true, postponing 5s");
+            autoDismissScheduled = true;
+            mainHandler.postDelayed(autoDismissRunnable, SPEECH_POSTPONE_MS);
+            return;
+        }
+
+        if (isAssistantSpeaking() && speechPostponeCount < MAX_SPEECH_POSTPONES) {
+            speechPostponeCount++;
+            wasSpeaking = true;
+            Log.i(TAG, "triggerAutoDismiss: assistant speaking (TTS active), postponing 5s ("
+                    + speechPostponeCount + "/" + MAX_SPEECH_POSTPONES + ")");
+            autoDismissScheduled = true;
+            mainHandler.postDelayed(autoDismissRunnable, SPEECH_POSTPONE_MS);
+            return;
+        }
+
+        if (wasSpeaking) {
+            wasSpeaking = false;
+            Log.i(TAG, "triggerAutoDismiss: assistant finished speaking, granting 15s reading window");
+            autoDismissScheduled = true;
+            mainHandler.postDelayed(autoDismissRunnable, AUTO_DISMISS_DELAY_MS);
+            return;
+        }
+
+        dismissedForCurrentSession = true;
+        Log.i(TAG, "Assistant card idle timeout (15s) reached: auto-dismissing via BACK");
+        svc.performGlobalAction(GLOBAL_ACTION_BACK);
+
+        mainHandler.postDelayed(() -> {
+            FgTracker cur = instance;
+            if (cur == null) return;
+            refreshForegroundPackageFromRoot();
+            if (GSA.equalsIgnoreCase(foregroundPackage)) {
+                Log.i(TAG, "Assistant still visible after 1st BACK, sending secondary BACK");
+                cur.performGlobalAction(GLOBAL_ACTION_BACK);
+            }
+        }, 500L);
     }
 
     private static boolean checkIsVoice(String pkg, String cls) {
@@ -309,7 +401,6 @@ public class FgTracker extends AccessibilityService {
         String p = pkg.toLowerCase();
         String c = cls != null ? cls.toLowerCase() : "";
 
-        // Universal speech recognition or voice search across any app (SmartTube, YouTube, Chrome, etc.)
         if (c.contains("voicesearch")
                 || c.contains("speechrecognizer")
                 || c.contains("recognizerintent")
@@ -318,7 +409,6 @@ public class FgTracker extends AccessibilityService {
             return true;
         }
 
-        // GSA-specific transient assistant dialogs
         if (p.equals(GSA)) {
             return c.contains("intentapi") || c.contains("handsfreeactivity");
         }

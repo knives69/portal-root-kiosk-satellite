@@ -26,6 +26,14 @@ must match it.
   postpones while the Assistant speaks (`AudioPlaybackConfiguration`), restarts on any touch, and
   sends `GLOBAL_ACTION_BACK` only while the Assistant is still foreground. Verified in logcat:
   armed 08:47:31.452 → fired 08:47:46.481 (15,03 s).
+- `apps/heyportal/` v1.5.2: **Binder power profiles** driven by `IPowerManager.isInteractive()`:
+  `NORMAL` (big 0/4, 2.3 GHz), `DEEP_SLEEP` on screen-off (all 4 BIG isolated @806 MHz, LITTLE capped
+  @1036 MHz) and `DEEP_SLEEP_ASSIST` (1 BIG @1344 MHz) when the four LITTLE cores stay ≥85 % busy.
+  Asymmetric hysteresis (1 tick up / 2 ticks down), `min_cpus` re-verified after every wake (the
+  Qualcomm launch boost otherwise leaves it at 2) and re-assert of the sleep profile if the system
+  overrides it. Verified on device: `bigMax=0 f=806400 littleCur=1036800` on screen-off,
+  `bigMax=1 f=1344000` under load, `bigMax=4 min_cpus=0` after wake. Adds a root-free self-test
+  (`app_process … PowerPerfHelper --test`).
 - `device/apply.sh`: fixed-location `TestProvider` (`setlocation.dex` + `location.conf`), 10 firmware
   log tags silenced via `persist.log.tag.*=S`, and the Hey Portal daemon start block (kills the
   previous instance, checks the listener in `/proc/net/tcp6`).

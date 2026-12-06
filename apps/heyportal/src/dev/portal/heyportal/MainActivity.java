@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -21,22 +22,26 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.BufferedReader;
-import java.io.File;
-import java.io.FileReader;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
+    private static final String GSA_PKG = "com.google.android.googlequicksearchbox";
     private static final String[] KEYWORDS = new String[]{
             "HEY_PORTAL_FB",
             "HEY_FACEBOOK",
-            "HEY_PORTAL",
             "ALEXA"
     };
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "heyportal-ui-io");
+        t.setDaemon(true);
+        return t;
+    });
     private Runnable pollRunnable;
 
     private TextView statusBadge;
@@ -45,14 +50,17 @@ public class MainActivity extends Activity {
     private TextView statCountValue;
     private TextView statLastWakeValue;
     private TextView statA11yValue;
+    private TextView statPowerValue;
     private TextView logTextView;
     private Switch autoLaunchSwitch;
     private Switch chimeSwitch;
     private Switch autoDismissSwitch;
+    private Switch sleepMgmtSwitch;
     private Button btnCycleKeyword;
 
     private boolean isPolling = false;
     private boolean updatingSwitches = false;
+    private volatile boolean refreshInFlight = false;
     private String activeKeyword = KEYWORDS[0];
 
     private final BroadcastReceiver wakeUiReceiver = new BroadcastReceiver() {
@@ -88,6 +96,23 @@ public class MainActivity extends Activity {
         stopPolling();
     }
 
+    @Override
+    protected void onDestroy() {
+        stopPolling();
+        ioExecutor.shutdownNow();
+        super.onDestroy();
+    }
+
+    private String getAppVersionName() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pi != null && pi.versionName != null) {
+                return pi.versionName;
+            }
+        } catch (Throwable ignored) {}
+        return "1.4.0";
+    }
+
     private void startPolling() {
         if (isPolling) return;
         isPolling = true;
@@ -110,11 +135,27 @@ public class MainActivity extends Activity {
     }
 
     private void refreshData() {
-        new Thread(() -> {
-            DaemonClient.Status s = DaemonClient.queryStatus(this);
-            String logContent = (s.logs != null && !s.logs.isEmpty()) ? s.logs : readRecentLog();
-            handler.post(() -> updateUI(s, logContent));
-        }).start();
+        if (refreshInFlight || ioExecutor.isShutdown()) return;
+        refreshInFlight = true;
+        ioExecutor.execute(() -> {
+            try {
+                DaemonClient.Status s = DaemonClient.queryStatus(this);
+                String logContent = (s.logs != null) ? s.logs : "";
+                handler.post(() -> updateUI(s, logContent));
+            } finally {
+                refreshInFlight = false;
+            }
+        });
+    }
+
+    private void runDaemonCommand(String cmd, boolean refreshAfter) {
+        if (ioExecutor.isShutdown()) return;
+        ioExecutor.execute(() -> {
+            DaemonClient.sendCommand(this, cmd);
+            if (refreshAfter) {
+                handler.post(this::refreshData);
+            }
+        });
     }
 
     private void updateUI(DaemonClient.Status s, String logContent) {
@@ -139,7 +180,8 @@ public class MainActivity extends Activity {
                 statEnrollValue.setText("Idle (" + (s.error.isEmpty() ? activeKeyword : s.error) + ")");
                 statEnrollValue.setTextColor(Color.parseColor("#FDD663"));
             }
-            statDaemonValue.setText("UID " + s.uid + " (PID " + s.pid + ") · Auth OK");
+            String verSuffix = (s.version != null && !s.version.isEmpty()) ? " · v" + s.version : "";
+            statDaemonValue.setText("UID " + s.uid + " (PID " + s.pid + ")" + verSuffix + " · Auth OK");
             statDaemonValue.setTextColor(Color.parseColor("#81C995"));
             statCountValue.setText(String.valueOf(s.count));
 
@@ -163,7 +205,26 @@ public class MainActivity extends Activity {
                     autoDismissSwitch.setChecked(adDef);
                 }
             }
+            if (sleepMgmtSwitch != null && s.hasSleepTelemetry && sleepMgmtSwitch.isChecked() != s.sleepMgmtEnabled) {
+                sleepMgmtSwitch.setChecked(s.sleepMgmtEnabled);
+            }
             updatingSwitches = false;
+
+            if (statPowerValue != null) {
+                if (!s.hasSleepTelemetry) {
+                    statPowerValue.setText("Pending daemon reboot (v1.5.0)");
+                    statPowerValue.setTextColor(Color.parseColor("#9AA0A6"));
+                } else if (!s.sleepMgmtEnabled) {
+                    statPowerValue.setText("Normal (deep sleep disabled)");
+                    statPowerValue.setTextColor(Color.parseColor("#9AA0A6"));
+                } else if (s.deepSleepActive) {
+                    statPowerValue.setText("Deep Sleep (4 BIG isolated · 4L ≤ 1036 MHz)");
+                    statPowerValue.setTextColor(Color.parseColor("#8AB4F8"));
+                } else {
+                    statPowerValue.setText("Awake · Full (BIG min=0 · ready)");
+                    statPowerValue.setTextColor(Color.parseColor("#81C995"));
+                }
+            }
         } else if (s.daemonOnline) {
             statusBadge.setText("▲  AUTH HANDSHAKE PENDING");
             statusBadge.setTextColor(Color.parseColor("#FBBC04"));
@@ -197,24 +258,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String readRecentLog() {
-        File f = new File("/sdcard/heyportal_events.log");
-        if (!f.exists()) return "";
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader br = new BufferedReader(new FileReader(f))) {
-            String line;
-            java.util.List<String> lines = new java.util.ArrayList<>();
-            while ((line = br.readLine()) != null) {
-                lines.add(line);
-            }
-            int start = Math.max(0, lines.size() - 15);
-            for (int i = start; i < lines.size(); i++) {
-                sb.append(lines.get(i)).append("\n");
-            }
-        } catch (Throwable ignored) {}
-        return sb.toString().trim();
-    }
-
     private String nextKeyword(String current) {
         for (int i = 0; i < KEYWORDS.length; i++) {
             if (KEYWORDS[i].equals(current)) {
@@ -235,7 +278,7 @@ public class MainActivity extends Activity {
 
         // 1. Header
         TextView title = new TextView(this);
-        title.setText("Hey Portal — AudioService Wake v1.3");
+        title.setText("Hey Portal — AudioService Wake v" + getAppVersionName());
         title.setTextColor(Color.WHITE);
         title.setTextSize(22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -270,6 +313,7 @@ public class MainActivity extends Activity {
         statCountValue = makeRow(cardTel, "Detection Count:", "0");
         statLastWakeValue = makeRow(cardTel, "Last Wake Trigger:", "None");
         statA11yValue = makeRow(cardTel, "Overlay Auto-Dismiss:", "Initializing...");
+        statPowerValue = makeRow(cardTel, "CPU Sleep Governor:", "Checking...");
         root.addView(cardTel);
 
         addSpace(root, 16);
@@ -286,7 +330,9 @@ public class MainActivity extends Activity {
         autoLaunchSwitch.setPadding(0, dp(4), 0, dp(8));
         autoLaunchSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
             if (updatingSwitches) return;
-            new Thread(() -> DaemonClient.sendCommand(this, "SET_AUTO_LAUNCH:" + isChecked)).start();
+            getSharedPreferences(FgTracker.PREFS_NAME, MODE_PRIVATE).edit()
+                    .putBoolean(TokenReceiver.PREF_AUTO_LAUNCH, isChecked).apply();
+            runDaemonCommand("SET_AUTO_LAUNCH:" + isChecked, false);
         });
         cardAction.addView(autoLaunchSwitch);
 
@@ -298,7 +344,9 @@ public class MainActivity extends Activity {
         chimeSwitch.setPadding(0, dp(4), 0, dp(8));
         chimeSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
             if (updatingSwitches) return;
-            new Thread(() -> DaemonClient.sendCommand(this, "SET_CHIME:" + isChecked)).start();
+            getSharedPreferences(FgTracker.PREFS_NAME, MODE_PRIVATE).edit()
+                    .putBoolean(TokenReceiver.PREF_CHIME, isChecked).apply();
+            runDaemonCommand("SET_CHIME:" + isChecked, false);
         });
         cardAction.addView(chimeSwitch);
 
@@ -308,13 +356,28 @@ public class MainActivity extends Activity {
         autoDismissSwitch.setTextSize(14);
         boolean adDef = getSharedPreferences(FgTracker.PREFS_NAME, MODE_PRIVATE).getBoolean(FgTracker.PREF_AUTO_DISMISS, true);
         autoDismissSwitch.setChecked(adDef);
-        autoDismissSwitch.setPadding(0, dp(4), 0, dp(14));
+        autoDismissSwitch.setPadding(0, dp(4), 0, dp(8));
         autoDismissSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
             if (updatingSwitches) return;
             getSharedPreferences(FgTracker.PREFS_NAME, MODE_PRIVATE).edit().putBoolean(FgTracker.PREF_AUTO_DISMISS, isChecked).apply();
             FgTracker.setEnabled(isChecked);
         });
         cardAction.addView(autoDismissSwitch);
+
+        sleepMgmtSwitch = new Switch(this);
+        sleepMgmtSwitch.setText("Deep sleep on screen off (4 BIG isolated · LITTLE ≤ 1036 MHz)");
+        sleepMgmtSwitch.setTextColor(Color.WHITE);
+        sleepMgmtSwitch.setTextSize(14);
+        boolean smDef = getSharedPreferences(FgTracker.PREFS_NAME, MODE_PRIVATE).getBoolean(TokenReceiver.PREF_SLEEP_MGMT, true);
+        sleepMgmtSwitch.setChecked(smDef);
+        sleepMgmtSwitch.setPadding(0, dp(4), 0, dp(14));
+        sleepMgmtSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
+            if (updatingSwitches) return;
+            getSharedPreferences(FgTracker.PREFS_NAME, MODE_PRIVATE).edit()
+                    .putBoolean(TokenReceiver.PREF_SLEEP_MGMT, isChecked).apply();
+            runDaemonCommand("SET_SLEEP_MGMT:" + isChecked, true);
+        });
+        cardAction.addView(sleepMgmtSwitch);
 
         LinearLayout btnRow1 = new LinearLayout(this);
         btnRow1.setOrientation(LinearLayout.HORIZONTAL);
@@ -328,8 +391,14 @@ public class MainActivity extends Activity {
                 FgTracker.onNewVoiceInvocation();
                 FgTracker.scheduleAutoDismiss();
                 Intent intent = new Intent(Intent.ACTION_VOICE_COMMAND);
-                intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(intent);
+                intent.setPackage(GSA_PKG);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                try {
+                    startActivity(intent);
+                } catch (Throwable fallback) {
+                    intent.setPackage(null);
+                    startActivity(intent);
+                }
                 Toast.makeText(this, "Dispatched ACTION_VOICE_COMMAND (auto-dismiss in 15s)", Toast.LENGTH_SHORT).show();
             } catch (Throwable t) {
                 Toast.makeText(this, "Failed: " + t.getMessage(), Toast.LENGTH_LONG).show();
@@ -350,10 +419,7 @@ public class MainActivity extends Activity {
 
         Button btnReEnroll = makeButton("RE-ENROLL", Color.parseColor("#34A853"));
         btnReEnroll.setOnClickListener(v -> {
-            new Thread(() -> {
-                DaemonClient.sendCommand(this, "RE_ENROLL");
-                handler.post(this::refreshData);
-            }).start();
+            runDaemonCommand("RE_ENROLL", true);
             Toast.makeText(this, "Requested re-enrollment (" + activeKeyword + ")", Toast.LENGTH_SHORT).show();
         });
         btnRow1.addView(btnReEnroll, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f));
@@ -370,10 +436,9 @@ public class MainActivity extends Activity {
             String next = nextKeyword(activeKeyword);
             activeKeyword = next;
             btnCycleKeyword.setText("KEYWORD: " + next);
-            new Thread(() -> {
-                DaemonClient.sendCommand(this, "SET_KEYWORD:" + next);
-                handler.post(this::refreshData);
-            }).start();
+            getSharedPreferences(FgTracker.PREFS_NAME, MODE_PRIVATE).edit()
+                    .putString(TokenReceiver.PREF_KEYWORD, next).apply();
+            runDaemonCommand("SET_KEYWORD:" + next, true);
             Toast.makeText(this, "Switching to " + next, Toast.LENGTH_SHORT).show();
         });
         btnRow2.addView(btnCycleKeyword, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f));
@@ -382,10 +447,7 @@ public class MainActivity extends Activity {
 
         Button btnStop = makeButton("STOP", Color.parseColor("#D93025"));
         btnStop.setOnClickListener(v -> {
-            new Thread(() -> {
-                DaemonClient.sendCommand(this, "STOP");
-                handler.post(this::refreshData);
-            }).start();
+            runDaemonCommand("STOP", true);
             Toast.makeText(this, "Sent STOP command", Toast.LENGTH_SHORT).show();
         });
         btnRow2.addView(btnStop, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));

@@ -192,6 +192,38 @@ with `{"ok":false,"error":"unauthorized"}` and the socket is closed.
 | `TRIGGER` | launches Assistant once (used by “TEST ASSISTANT INTENT”) |
 | `SET_AUTO_LAUNCH:true|false` | toggles the automatic `VOICE_COMMAND` on detection |
 
+## 7.0 Power profiles (v1.5.0+)
+
+The daemon drives **three** perf profiles through `vendor.perfservice` (Binder, no `sh` forks),
+following `IPowerManager.isInteractive()`:
+
+| profile | when | BIG min/max cores | BIG max freq | LITTLE max |
+|---|---|---|---|---|
+| `NORMAL` | screen on | 0 / 4 | 2 304 000 | — |
+| `DEEP_SLEEP` | screen off ≥15 s, low load | 0 / **0** | 806 400 | **1 036** |
+| `DEEP_SLEEP_ASSIST` | screen off, 4 LITTLE cores ≥85 % busy (1 tick) | 0 / **1** | 1 344 000 | 1 036 |
+
+Asymmetric hysteresis: scale **up** in 1 tick (≤10 s), scale **down** in 2 ticks (20 s) below 55 %.
+`min_cpus` is re-verified after every wake (Qualcomm's launch boost otherwise leaves it at 2) and the
+sleep profile is re-asserted if the system overrides it.
+
+`OP_BIG_MAX_FREQ=806` is kept on purpose next to `max_cpus=0`: safety net for a temporary boost, the
+wake-loop condition (`readBigMaxFreq() >= 2 000 000` before launching the Assistant) and proof that
+the lock was released (`806 400 → 2 304 000`).
+
+**Self-test without root** (it changes the state; the daemon restores it):
+
+```sh
+APK=$(adb shell pm path dev.portal.heyportal | sed 's/package://')
+adb shell "CLASSPATH=$APK app_process /system/bin dev.portal.heyportal.binder.PowerPerfHelper --test"
+# SLEEP(34)   bigMax=0 bigMaxFreq=806400  littleCur=1036800
+# ASSIST(35)  bigMax=1 bigMaxFreq=1344000
+# NORMAL(36)  bigMax=4 bigMaxFreq=2304000
+```
+
+Note: `cpu0/scaling_max_freq` cannot be read even by root in the `shell` domain (SELinux), so the
+little-cluster cap is proven by `littleCur=1036800` and `stats/time_in_state` instead.
+
 ## 7.1 Assistant auto-dismiss (v1.3.0)
 
 Ported from [portal-okgoogle](https://github.com/knives69/portal-okgoogle). The accessibility service
@@ -257,12 +289,13 @@ adb logcat -s HeyPortal_Binder HeyPortal_Daemon WakeWordManager
 | root | obtained by the CVE-2026-43499 autoroot chain; daemon started from the boot script as uid 0 |
 | enrollment | `ENROLLED kw=HEY_PORTAL_FB enrollId=1` (27-11-2026 22:37) |
 | idle cost | 0.0 % of one core (daemon), vs ~16.5 % for a CPU-based wake-word service |
-| versions | v1.1.0 = token auth · v1.2.0 = chime + wake display, `WakeReceiver`, `linkToDeath`, 60 s watchdog, log rotation · **v1.3.0** = 15 s Assistant auto-dismiss (`FgTracker` accessibility service, TTS-aware, touch-reset, safe `BACK`) |
+| versions | v1.1.0 = token auth · v1.2.0 = chime + wake display, `WakeReceiver`, `linkToDeath`, 60 s watchdog · v1.3.0 = 15 s Assistant auto-dismiss (`FgTracker`, TTS-aware, touch-reset, safe `BACK`) · v1.5.0+ = Binder power profiles (`NORMAL` / `DEEP_SLEEP` / `DEEP_SLEEP_ASSIST`) · **v1.5.2** = asymmetric hysteresis + `--test` self-check |
 | dashboard | `● ACTIVE · LISTENING (HEY_PORTAL_FB)`, daemon `UID 0 (PID …) · Auth OK` |
 | detections | 12 real detections of `HEY_PORTAL_FB`, confidence 0.995–1.000 |
-| build output | `heyportal.apk` = `64532df2c3ce1571`, 189.810 B (`versionCode=4`, v1.3.0) |
+| build output | `heyportal.apk` = `d68f04a4fc338ed4`, 198.002 B (`versionCode=11`, v1.5.2) |
 | auto-dismiss | armed 08:47:31.452 → fired 08:47:46.481 (**15,03 s**), `stillAssistant=true`, `BACK` only if the Assistant is foreground |
-| detections | 18 accumulated, confidence 0.974–1.000 |
+| detections | 18+ accumulated, confidence 0.974–1.000 |
+| power | verified live: screen off → `bigMax=0 f=806400 littleCur=1036800`; load 30 s → `ASSIST bigMax=1 f=1344000`; wake → `bigMax=4 min_cpus=0 f=2304000` |
 
 ## 12. License
 

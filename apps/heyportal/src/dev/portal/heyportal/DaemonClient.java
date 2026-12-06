@@ -11,14 +11,18 @@ import java.io.PrintWriter;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 
 public final class DaemonClient {
     public static final int PORT = 45454;
 
+    // Auto-falls back to STATUS + LOGS if an older daemon (v1.2) is still running before reboot.
+    private static volatile boolean sSupportsStatusFull = true;
+
     public static class Status {
         public boolean daemonOnline;
         public boolean authenticated;
-        public String banner = "";
+        public String version = "";
         public int pid;
         public int uid;
         public boolean enrolled;
@@ -30,6 +34,9 @@ public final class DaemonClient {
         public long lastTs;
         public boolean autoLaunch = true;
         public boolean chimeEnabled = true;
+        public boolean sleepMgmtEnabled = true;
+        public boolean deepSleepActive = false;
+        public boolean hasSleepTelemetry = false;
         public String logs = "";
         public String error = "";
     }
@@ -38,8 +45,8 @@ public final class DaemonClient {
         try (Socket reqSock = new Socket()) {
             reqSock.connect(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT), 1500);
             reqSock.setSoTimeout(2500);
-            BufferedReader rIn = new BufferedReader(new InputStreamReader(reqSock.getInputStream()));
-            PrintWriter rOut = new PrintWriter(new OutputStreamWriter(reqSock.getOutputStream()), true);
+            BufferedReader rIn = new BufferedReader(new InputStreamReader(reqSock.getInputStream(), StandardCharsets.UTF_8));
+            PrintWriter rOut = new PrintWriter(new OutputStreamWriter(reqSock.getOutputStream(), StandardCharsets.UTF_8), true);
             String banner = rIn.readLine();
             if (banner == null || !banner.startsWith("HEYPORTAL_DAEMON ")) {
                 throw new IllegalStateException("Unexpected daemon banner: " + banner);
@@ -72,8 +79,8 @@ public final class DaemonClient {
                 sock.connect(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT), 1500);
                 sock.setSoTimeout(2500);
 
-                PrintWriter out = new PrintWriter(new OutputStreamWriter(sock.getOutputStream()), true);
-                BufferedReader in = new BufferedReader(new InputStreamReader(sock.getInputStream()));
+                PrintWriter out = new PrintWriter(new OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8), true);
+                BufferedReader in = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
 
                 String banner = in.readLine();
                 if (banner == null || !banner.startsWith("HEYPORTAL_DAEMON ")) {
@@ -101,26 +108,51 @@ public final class DaemonClient {
         throw new SecurityException("Token unavailable via Binder");
     }
 
+    private static void populateStatus(Status s, JSONObject obj) {
+        s.daemonOnline = obj.optBoolean("ok", false);
+        s.authenticated = true;
+        s.version = obj.optString("version", "");
+        s.pid = obj.optInt("pid", -1);
+        s.uid = obj.optInt("uid", -1);
+        s.enrolled = obj.optBoolean("enrolled", false);
+        s.enrollId = obj.optInt("enrollId", -1);
+        s.keyword = obj.optString("keyword", "HEY_PORTAL_FB");
+        s.count = obj.optInt("count", 0);
+        s.lastKw = obj.optString("lastKw", "");
+        s.lastConf = (float) obj.optDouble("lastConf", 0.0);
+        s.lastTs = obj.optLong("lastTs", 0);
+        s.autoLaunch = obj.optBoolean("autoLaunch", true);
+        s.chimeEnabled = obj.optBoolean("chime", true);
+        s.hasSleepTelemetry = obj.has("sleepMgmt");
+        s.sleepMgmtEnabled = obj.optBoolean("sleepMgmt", true);
+        s.deepSleepActive = obj.optBoolean("deepSleep", false);
+        s.error = obj.optString("error", "");
+        if (obj.has("logs")) {
+            s.logs = obj.optString("logs", "");
+        }
+    }
+
     public static Status queryStatus(Context ctx) {
         Status s = new Status();
         try {
+            if (sSupportsStatusFull) {
+                String fullLine = exchangeAuthenticated(ctx, "STATUS_FULL");
+                if (fullLine != null) {
+                    JSONObject obj = new JSONObject(fullLine);
+                    if (obj.optBoolean("ok", false)) {
+                        populateStatus(s, obj);
+                        return s;
+                    }
+                    if ("unknown_command".equals(obj.optString("error"))) {
+                        sSupportsStatusFull = false;
+                    }
+                }
+            }
+
+            // Legacy v1.2 fallback: separate STATUS and LOGS commands.
             String line = exchangeAuthenticated(ctx, "STATUS");
             if (line != null) {
-                JSONObject obj = new JSONObject(line);
-                s.daemonOnline = obj.optBoolean("ok", false);
-                s.authenticated = true;
-                s.pid = obj.optInt("pid", -1);
-                s.uid = obj.optInt("uid", -1);
-                s.enrolled = obj.optBoolean("enrolled", false);
-                s.enrollId = obj.optInt("enrollId", -1);
-                s.keyword = obj.optString("keyword", "HEY_PORTAL_FB");
-                s.count = obj.optInt("count", 0);
-                s.lastKw = obj.optString("lastKw", "");
-                s.lastConf = (float) obj.optDouble("lastConf", 0.0);
-                s.lastTs = obj.optLong("lastTs", 0);
-                s.autoLaunch = obj.optBoolean("autoLaunch", true);
-                s.chimeEnabled = obj.optBoolean("chime", true);
-                s.error = obj.optString("error", "");
+                populateStatus(s, new JSONObject(line));
             }
             String logsLine = exchangeAuthenticated(ctx, "LOGS");
             if (logsLine != null) {
