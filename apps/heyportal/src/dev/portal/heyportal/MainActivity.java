@@ -218,7 +218,7 @@ public class MainActivity extends Activity {
                     statPowerValue.setText("Normal (deep sleep disabled)");
                     statPowerValue.setTextColor(Color.parseColor("#9AA0A6"));
                 } else if (s.deepSleepActive) {
-                    statPowerValue.setText("Deep Sleep (4 BIG isolated · 4L ≤ 1036 MHz)");
+                    statPowerValue.setText("Deep Sleep (BIG 0–1 @ 1344 · LITTLE ≤ 1248 MHz)");
                     statPowerValue.setTextColor(Color.parseColor("#8AB4F8"));
                 } else {
                     statPowerValue.setText("Awake · Full (BIG min=0 · ready)");
@@ -365,7 +365,7 @@ public class MainActivity extends Activity {
         cardAction.addView(autoDismissSwitch);
 
         sleepMgmtSwitch = new Switch(this);
-        sleepMgmtSwitch.setText("Deep sleep on screen off (4 BIG isolated · LITTLE ≤ 1036 MHz)");
+        sleepMgmtSwitch.setText("Deep sleep on screen off (camera-safe: BIG 0–1 @ 1344 MHz)");
         sleepMgmtSwitch.setTextColor(Color.WHITE);
         sleepMgmtSwitch.setTextSize(14);
         boolean smDef = getSharedPreferences(FgTracker.PREFS_NAME, MODE_PRIVATE).getBoolean(TokenReceiver.PREF_SLEEP_MGMT, true);

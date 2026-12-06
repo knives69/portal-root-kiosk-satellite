@@ -42,7 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class RootDaemon {
     private static final String TAG = "HeyPortal_Daemon";
-    private static final String VERSION = "1.5.2";
+    private static final String VERSION = "1.5.3";
     public static final int PORT = 45454;
     public static final String BANNER = "HEYPORTAL_DAEMON v2 AUTH_REQUIRED";
 
@@ -94,13 +94,8 @@ public final class RootDaemon {
     private static volatile boolean chimeEnabled = true;
     private static volatile boolean sleepMgmtEnabled = true;
     private static volatile boolean inDeepSleep = false;
-    private static volatile boolean deepSleepAssist = false;
-    private static volatile int lowLoadTicks = 0;
     private static volatile int lastPerfHandle = -1;
     private static volatile long screenOffSinceMs = 0L;
-
-    private static final int ASSIST_UP_BUSY_PCT = 85;
-    private static final int ASSIST_DOWN_BUSY_PCT = 55;
 
     private static final AtomicInteger detectionCount = new AtomicInteger(0);
     private static volatile String lastKeyword = "";
@@ -200,7 +195,6 @@ public final class RootDaemon {
 
             if (interactive) {
                 screenOffSinceMs = 0L;
-                lowLoadTicks = 0;
                 if (inDeepSleep) {
                     applyNormalLocked("interactive_poll");
                 } else if (verifyNormalFloor && PowerPerfHelper.readBigMinCpus() > 0) {
@@ -214,37 +208,14 @@ public final class RootDaemon {
                 }
                 if (!inDeepSleep) {
                     if (now - screenOffSinceMs >= SLEEP_GRACE_MS) {
-                        applyDeepSleepLocked("screen_off_grace", false);
+                        applyDeepSleepLocked("screen_off_grace");
                     }
                     return;
                 }
 
-                // Asymmetric hysteresis while in deep sleep:
-                // fast scale-up (1 tick <=10s @ >=85%) to unlock 1 BIG @ 1344MHz,
-                // conservative scale-down (2 ticks = 20s @ <=55%) back to 0 BIG.
-                int avgBusy = PowerPerfHelper.readLittleAvgBusyPct();
-                if (!deepSleepAssist) {
-                    if (avgBusy >= ASSIST_UP_BUSY_PCT) {
-                        lowLoadTicks = 0;
-                        applyDeepSleepLocked("presence_load_" + avgBusy + "pct", true);
-                        return;
-                    }
-                } else {
-                    if (avgBusy >= 0 && avgBusy <= ASSIST_DOWN_BUSY_PCT) {
-                        lowLoadTicks++;
-                        if (lowLoadTicks >= 2) {
-                            lowLoadTicks = 0;
-                            applyDeepSleepLocked("idle_return_" + avgBusy + "pct", false);
-                            return;
-                        }
-                    } else {
-                        lowLoadTicks = 0;
-                    }
-                }
-
-                int expectedBigMax = deepSleepAssist ? 1 : 0;
-                if (PowerPerfHelper.readBigMaxCpus() != expectedBigMax) {
-                    applyDeepSleepLocked("reassert_sleep", deepSleepAssist);
+                // Re-assert camera-safe deep sleep (BIG min=0 max=1) on every 10s tick if drifted.
+                if (PowerPerfHelper.readBigMaxCpus() != 1) {
+                    applyDeepSleepLocked("reassert_sleep");
                 }
             }
         }
@@ -273,12 +244,10 @@ public final class RootDaemon {
         final boolean neededWake;
         synchronized (POWER_LOCK_OBJ) {
             screenOffSinceMs = 0L;
-            lowLoadTicks = 0;
             neededWake = inDeepSleep;
             if (neededWake) {
                 PowerPerfHelper.releaseActiveLockNow();
                 inDeepSleep = false;
-                deepSleepAssist = false;
             }
         }
         if (neededWake) {
@@ -320,19 +289,16 @@ public final class RootDaemon {
         }
     }
 
-    private static void applyDeepSleepLocked(String reason, boolean assistOneBig) {
-        int h = assistOneBig
-                ? PowerPerfHelper.applyDeepSleepAssistProfile()
-                : PowerPerfHelper.applyDeepSleepProfile();
+    private static void applyDeepSleepLocked(String reason) {
+        int h = PowerPerfHelper.applyDeepSleepProfile();
         if (h >= 0) {
             inDeepSleep = true;
-            deepSleepAssist = assistOneBig;
             lastPerfHandle = h;
             try { Thread.sleep(150L); } catch (InterruptedException ignored) {}
             String rb = PowerPerfHelper.readbackSummary();
-            String mode = assistOneBig ? "DEEP_SLEEP_ASSIST (1B@1344/4L@1036)" : "DEEP_SLEEP (0B/4L@1036)";
-            Log.i(TAG, "Entered " + mode + " (" + reason + ", handle=" + h + ") [" + rb + "]");
-            appendLog("POWER: " + mode + " (" + reason + ")");
+            Log.i(TAG, "Entered DEEP_SLEEP (BIG 0-1@1344 / LITTLE<=1248, " + reason
+                    + ", handle=" + h + ") [" + rb + "]");
+            appendLog("POWER: DEEP_SLEEP (BIG 0-1@1344 / 4L<=1248, " + reason + ")");
         }
     }
 
@@ -341,7 +307,6 @@ public final class RootDaemon {
         if (h >= 0) {
             boolean wasSleep = inDeepSleep;
             inDeepSleep = false;
-            deepSleepAssist = false;
             lastPerfHandle = h;
             try { Thread.sleep(150L); } catch (InterruptedException ignored) {}
             String rb = PowerPerfHelper.readbackSummary();

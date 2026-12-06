@@ -12,12 +12,12 @@ import java.lang.reflect.Method;
  * PowerPerfHelper — Direct Binder interface to Android IPowerManager and Qualcomm
  * vendor.perfservice (com.qualcomm.qti.IPerfManager), avoiding shell forks.
  *
- * Verified profiles on Meta Portal+ (msm8998, Android 9):
+ * Verified camera-safe profiles on Meta Portal+ (msm8998, Android 9):
  *   - Awake / Normal: KSM off, BIG core_ctl min=0, cpubw min_freq=1 (full 8 cores & max freqs).
- *   - Deep Sleep (screen OFF, idle): KSM off, BIG min=0 & max=0 (all 4 BIG cores isolated @ 806MHz),
- *     LITTLE capped @ 1036MHz (4 LITTLE cores free), cpubw min_freq=1.
- *   - Deep Sleep Assist (screen OFF, sustained high load / active presence):
- *     KSM off, BIG min=0 & max=1 (3 BIG isolated, 1 BIG available @ 1344MHz), LITTLE @ 1036MHz.
+ *   - Deep Sleep (screen OFF): KSM off, BIG min=0 & max=1 @ 1344MHz (3 BIG always isolated;
+ *     4th BIG idles isolated when absent and wakes in <10ms inside kernel core_ctl on sudden
+ *     mm-camera/oem_dewarp bursts so camera buffers never starve), LITTLE capped @ 1248MHz,
+ *     cpubw min_freq=1.
  */
 public final class PowerPerfHelper {
     private static final String TAG = "HeyPortal_Power";
@@ -46,23 +46,16 @@ public final class PowerPerfHelper {
             OP_CPUBW_MIN_FREQ, 1
     };
 
-    // Deep sleep (absent / idle): all 4 BIG isolated @ 806MHz, 4 LITTLE capped @ 1036MHz.
+    // Camera-safe Deep Sleep: BIG min=0, max=1 @ 1344MHz + LITTLE max=1248MHz.
+    // Never uses BIG max=0 because sudden mm-camera/oem_dewarp 6fps bursts can starve buffers
+    // and lock up the camera HAL until reboot. With min=0 max=1, kernel core_ctl keeps all
+    // 4 BIG cores isolated when idle and wakes 1 BIG in <10ms if presence/camera spikes.
     private static final int[] BUNDLE_DEEP_SLEEP = new int[]{
-            OP_KSM_DISABLE, 1,
-            OP_BIG_MIN_CORES, 0,
-            OP_BIG_MAX_CORES, 0,
-            OP_BIG_MAX_FREQ, 806,
-            OP_LITTLE_MAX_FREQ, 1036,
-            OP_CPUBW_MIN_FREQ, 1
-    };
-
-    // Adaptive assist during screen-off presence bursts: 1 BIG unlocked @ 1344MHz, 3 BIG isolated.
-    private static final int[] BUNDLE_DEEP_SLEEP_ASSIST = new int[]{
             OP_KSM_DISABLE, 1,
             OP_BIG_MIN_CORES, 0,
             OP_BIG_MAX_CORES, 1,
             OP_BIG_MAX_FREQ, 1344,
-            OP_LITTLE_MAX_FREQ, 1036,
+            OP_LITTLE_MAX_FREQ, 1248,
             OP_CPUBW_MIN_FREQ, 1
     };
 
@@ -228,10 +221,6 @@ public final class PowerPerfHelper {
         return acquireBundle(0, BUNDLE_DEEP_SLEEP, false);
     }
 
-    public static int applyDeepSleepAssistProfile() {
-        return acquireBundle(0, BUNDLE_DEEP_SLEEP_ASSIST, false);
-    }
-
     public static int readIntFile(String path, int fallback) {
         try (BufferedReader br = new BufferedReader(new FileReader(path))) {
             String line = br.readLine();
@@ -294,12 +283,13 @@ public final class PowerPerfHelper {
      * Standalone active self-test invocable via app_process from adb shell (uid 2000):
      *   CLASSPATH=<apk> app_process /system/bin dev.portal.heyportal.binder.PowerPerfHelper --test
      *
-     * NOTE: Mutates active vendor.perfservice state (cycles SLEEP -> ASSIST -> NORMAL and
-     * leaves NORMAL applied; NOT a passive read-only check).
+     * NOTE: Mutates active vendor.perfservice state (cycles SLEEP -> NORMAL and
+     * leaves NORMAL applied; NOT a passive read-only check). Avoid running while display
+     * is OFF under heavy camera load.
      */
     public static void main(String[] args) {
         if (args == null || args.length == 0 || !"--test".equals(args[0])) {
-            System.out.println("Usage: PowerPerfHelper --test  (active test: cycles SLEEP -> ASSIST -> NORMAL)");
+            System.out.println("Usage: PowerPerfHelper --test  (active test: cycles SLEEP -> NORMAL)");
             return;
         }
         System.out.println("NOTE: Active test — mutates perfservice state and ends in NORMAL.");
@@ -307,9 +297,6 @@ public final class PowerPerfHelper {
         int hSleep = acquireBundle(8000, BUNDLE_DEEP_SLEEP, false);
         try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
         System.out.println("SLEEP(" + hSleep + "): " + readbackSummary());
-        int hAssist = acquireBundle(8000, BUNDLE_DEEP_SLEEP_ASSIST, false);
-        try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
-        System.out.println("ASSIST(" + hAssist + "): " + readbackSummary());
         releaseActiveLockNow();
         try { Thread.sleep(200); } catch (InterruptedException ignored) {}
         int hNorm = applyNormalProfileAfterRelease();

@@ -200,10 +200,17 @@ following `IPowerManager.isInteractive()`:
 | profile | when | BIG min/max cores | BIG max freq | LITTLE max |
 |---|---|---|---|---|
 | `NORMAL` | screen on | 0 / 4 | 2 304 000 | — |
-| `DEEP_SLEEP` | screen off ≥15 s, low load | 0 / **0** | 806 400 | **1 036** |
-| `DEEP_SLEEP_ASSIST` | screen off, 4 LITTLE cores ≥85 % busy (1 tick) | 0 / **1** | 1 344 000 | 1 036 |
+| `DEEP_SLEEP` | screen off ≥15 s | 0 / **1** | 1 344 000 | **1 248** |
 
-Asymmetric hysteresis: scale **up** in 1 tick (≤10 s), scale **down** in 2 ticks (20 s) below 55 %.
+**Why `BIG max=1` and not `max=0`:** with all four BIG cores isolated, a sudden burst of
+`oem_dewarp`/`mm-camera` work after someone appears can starve the camera pipeline and **wedge the
+HAL permanently** (`mct_stream_get_metadata_buffer: Failed to get_buf`, `Request ID counter` frozen) —
+observed on device. Keeping one BIG core lets the kernel's `core_ctl` bring it up in <10 ms with no
+userspace poll window. Three BIG cores stay isolated and frequencies stay capped (1344 MHz BIG /
+1248 MHz LITTLE while the screen is off).
+
+⚠️ **Never run heavy CPU stress tests while the screen is off** on this device: that is what wedged
+the HAL (it does not recover without a reboot).
 `min_cpus` is re-verified after every wake (Qualcomm's launch boost otherwise leaves it at 2) and the
 sleep profile is re-asserted if the system overrides it.
 
@@ -289,13 +296,14 @@ adb logcat -s HeyPortal_Binder HeyPortal_Daemon WakeWordManager
 | root | obtained by the CVE-2026-43499 autoroot chain; daemon started from the boot script as uid 0 |
 | enrollment | `ENROLLED kw=HEY_PORTAL_FB enrollId=1` (27-11-2026 22:37) |
 | idle cost | 0.0 % of one core (daemon), vs ~16.5 % for a CPU-based wake-word service |
-| versions | v1.1.0 = token auth · v1.2.0 = chime + wake display, `WakeReceiver`, `linkToDeath`, 60 s watchdog · v1.3.0 = 15 s Assistant auto-dismiss (`FgTracker`, TTS-aware, touch-reset, safe `BACK`) · v1.5.0+ = Binder power profiles (`NORMAL` / `DEEP_SLEEP` / `DEEP_SLEEP_ASSIST`) · **v1.5.2** = asymmetric hysteresis + `--test` self-check |
+| versions | v1.1.0 = token auth · v1.2.0 = chime + wake display, `WakeReceiver`, `linkToDeath`, 60 s watchdog · v1.3.0 = 15 s Assistant auto-dismiss (`FgTracker`, TTS-aware, touch-reset, safe `BACK`) · v1.5.0+ = Binder power profiles (`NORMAL` / `DEEP_SLEEP` / `DEEP_SLEEP_ASSIST`) · v1.5.2 = hysteresis + `--test` self-check · **v1.5.3** = camera-safe single sleep profile (`BIG max=1 @1344`, LITTLE 1248) |
 | dashboard | `● ACTIVE · LISTENING (HEY_PORTAL_FB)`, daemon `UID 0 (PID …) · Auth OK` |
 | detections | 12 real detections of `HEY_PORTAL_FB`, confidence 0.995–1.000 |
-| build output | `heyportal.apk` = `9c8ac7c3561202c8`, 198.002 B (`versionCode=11`, v1.5.2) |
+| build output | `heyportal.apk` = `87e7913dba3b1637`, 198.002 B (`versionCode=11`, v1.5.2) |
 | auto-dismiss | armed 08:47:31.452 → fired 08:47:46.481 (**15,03 s**), `stillAssistant=true`, `BACK` only if the Assistant is foreground |
 | detections | 18+ accumulated, confidence 0.974–1.000 |
-| power | verified live: screen off → `bigMax=0 f=806400 littleCur=1036800`; load 30 s → `ASSIST bigMax=1 f=1344000`; wake → `bigMax=4 min_cpus=0 f=2304000` |
+| power | verified live: screen off → `bigMax=1 f=1344000`; wake → `bigMax=4 min_cpus=0 f=2304000`; HAL recovers (`Request ID counter` ~30 fps) |
+| presence | works with the CPU cap active; needs reasonable light (AEC red-gain ≈ 48× in the dark → no detection) |
 
 ## 12. License
 
