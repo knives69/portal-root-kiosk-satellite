@@ -1246,11 +1246,15 @@ public final class AutorootService extends Service {
                 + "while [ -z \"$Z\" ] && [ $N -lt 150 ]; do "
                 + "Z=$(grep -m1 '^BEGIN:' $OUT 2>/dev/null | cut -d: -f2- | tr -d '\\r'); "
                 + "[ -n \"$Z\" ] || sleep 0.2; N=$((N+1)); done; "
-                + "T=${Z%.zip}.tmp; L=; N=0; "
+                + "T=${Z%.zip}.tmp; L=; N=0; O=0; "
                 + "while [ -z \"$L\" ] && [ -n \"$Z\" ] && [ $N -lt 600 ]; do "
                 + "if [ -f \"$T\" ]; then "
-                + "L=$(grep -a -m1 -E 'memory +: 0x[0-9a-fA-F]+ -' \"$T\" 2>/dev/null); "
-                + "fi; "
+                + "S=$(stat -c %s \"$T\" 2>/dev/null); "
+                + "if [ -n \"$S\" ] && [ \"$S\" -gt \"$O\" ]; then "
+                + "A=$O; [ \"$A\" -gt 256 ] && A=$((A-256)); "
+                + "L=$(tail -c +$((A+1)) \"$T\" 2>/dev/null | grep -a -m1 -E 'memory +: 0x[0-9a-fA-F]+ -'); "
+                + "O=$S; "
+                + "fi; fi; "
                 + "[ -n \"$L\" ] || sleep 0.2; N=$((N+1)); done; "
                 + "setprop ctl.stop dumpstatez 2>/dev/null; "
                 + "kill -9 $BP 2>/dev/null; "
@@ -1722,7 +1726,8 @@ public final class AutorootService extends Service {
             // handoff stalls. finishShizukuHandoff owns the retry.
             long deadlineMs = System.currentTimeMillis() + HANDOFF_WAIT_MS;
             while (System.currentTimeMillis() < deadlineMs) {
-                Thread.sleep(2000);
+                // 1.20.3: check immediately then poll every 500 ms instead of
+                // sleeping 2 s before the first check (saves ~1.5-2 s).
                 String newPid = shell("pidof shizuku_server").trim().split("\\s+")[0];
                 if (!newPid.isEmpty() && newPid.matches("\\d+")
                         && shizukuUid(newPid) == 0) {
@@ -1730,6 +1735,7 @@ public final class AutorootService extends Service {
                     logFile("shizuku root ok pid=" + newPid);
                     return true;
                 }
+                Thread.sleep(500);
             }
             Log.w(TAG, "shizuku did not come up as uid 0");
             logFile("shizuku root failed");
