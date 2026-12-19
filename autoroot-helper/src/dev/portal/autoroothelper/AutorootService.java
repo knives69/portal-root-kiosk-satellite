@@ -1231,6 +1231,13 @@ public final class AutorootService extends Service {
 
     private String discoverMemstartFastOnce() {
         String script = ""
+                + "BR=/data/user_de/0/com.android.shell/files/bugreports; "
+                + "N=$(date +%s); "
+                + "for F in $BR/bugreport-*; do "
+                + "[ -f \"$F\" ] || continue; "
+                + "MT=$(stat -c %Y \"$F\" 2>/dev/null) || continue; "
+                + "[ $((N - MT)) -gt 86400 ] && rm -f \"$F\" 2>/dev/null; "
+                + "done; "
                 + "OUT=/data/local/tmp/portal-autoroot/bugreport.out; "
                 + "rm -f $OUT; "
                 + "bugreportz -p > $OUT 2>&1 & BP=$!; "
@@ -1248,6 +1255,7 @@ public final class AutorootService extends Service {
                 + "setprop ctl.stop dumpstatez 2>/dev/null; "
                 + "kill -9 $BP 2>/dev/null; "
                 + "if [ -n \"$Z\" ]; then rm -f \"$Z\" \"$T\" \"${Z%.zip}-dumpstate_log-\"* 2>/dev/null; fi; "
+                + "rm -f \"$OUT\" 2>/dev/null; "
                 + "echo \"$L\"";
         try {
             String out = shell(script, 200000);
@@ -1300,7 +1308,13 @@ public final class AutorootService extends Service {
                 String text = extractBugreportText(zip);
                 return memstartFromText(text);
             } finally {
-                shell("rm -f " + zipPath);
+                String base = zipPath.endsWith(".zip")
+                        ? zipPath.substring(0, zipPath.length() - 4)
+                        : zipPath;
+                shell("rm -f " + zipPath + " " + base + ".tmp "
+                        + base + "-dumpstate_log-* "
+                        + "/data/local/tmp/portal-autoroot/bugreport.out "
+                        + "2>/dev/null");
             }
         } catch (Exception error) {
             Log.w(TAG, "memstart discovery failed", error);
