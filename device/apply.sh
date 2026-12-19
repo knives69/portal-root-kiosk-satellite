@@ -308,5 +308,13 @@ fi
 # log "kallsyms_lines=$(wc -l < $TMP/kallsyms.txt 2>/dev/null)"
 # log "pstore_bytes=$(wc -c < $TMP/pstore.txt 2>/dev/null)"
 
+# ── 3c) RED DE SEGURIDAD: appop CAMERA de aiservice ──────────────────────────────
+#     El helper (autoroot-helper 1.16+) silencia la cámara con `CAMERA ignore` antes
+#     de lanzar cada intento y la restaura en un finally (y al arrancar el servicio).
+#     Si un PANIC a mitad de intento dejó el op en ignore, aquí (root, +6 min) se
+#     restaura por si el helper no llegó. `allow` reabre la cámara en ~3 s.
+appops set com.facebook.portal.aiservice CAMERA allow 2>/dev/null
+log "camera_appop=$(appops get com.facebook.portal.aiservice CAMERA 2>/dev/null | head -1 | cut -c1-40)"
+
 log "fin"
 exit 0
