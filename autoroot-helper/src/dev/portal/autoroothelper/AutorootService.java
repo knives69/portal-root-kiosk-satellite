@@ -557,6 +557,27 @@ public final class AutorootService extends Service {
                         + " sweep=" + winSweepsDone
                         + " killed=" + (killed == null ? "error" : killed));
             }
+            // Fast path (2026-12-19): a WIN verdict means the exploit's own
+            // phase is done, but `sh run.sh` can linger for minutes (the
+            // 120 s win-stall grace alone, measured at ~129 s after WIN in
+            // the 09:11 boot). The success condition is reachable earlier:
+            // the root daemon answering `ID uid=0` on 37373. Poll it from
+            // the watchdog while the call is still open; the moment it
+            // serves, cut the stalled shell so the handoff starts at once.
+            if (verdict == AttemptWatchdog.VERDICT_WIN
+                    && !daemonPresent && daemonServingRoot()) {
+                daemonPresent = true;
+                logFile("win+daemon serving: cutting attempt " + attempts
+                        + " early at +" + (nowMs - winVerdictAtMs) + "ms after WIN");
+                AdbClient client = activeClient;
+                if (client != null) {
+                    try {
+                        client.close();
+                    } catch (Exception ignored) {
+                    }
+                    break;
+                }
+            }
             if (verdict == AttemptWatchdog.VERDICT_FAIL && daemonPresent
                     && AttemptWatchdog.shouldSweepFailStall(verdict,
                             daemonPresent, nowMs - failVerdictAtMs,
