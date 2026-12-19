@@ -41,6 +41,14 @@ must match it.
   `core_ctl/min_cpus=2`, plus artifact hardening (`portal-release-*/` + `MANIFEST.sha256`).
 
 ### Changed
+- `autoroot-helper` 1.16: **camera quiet** during each root attempt — `appops set
+  com.facebook.portal.aiservice CAMERA ignore` before `run.sh` and `allow` in a `finally`; also
+  restored unconditionally when the service starts (a panic mid-attempt could leave the app-op
+  ignored). Verified on device: camera closes in ~4 s and reopens in ~3 s, same aiservice pid.
+  Reason: presence (aiservice + camera) adds load in the landing window and the exploit lands
+  less often with someone in front.
+- `device/apply.sh` (v8+3c): safety `appops set … CAMERA allow` + `camera_appop=` log line.
+
 - `device/apply.sh` v8: only the blocks with verified effect are active; the rest (printk,
   lowmemorykiller, swappiness, `cnss_diag`, thermal renice, `skip_validate`, kallsyms/pstore) are
   kept **commented** with the evidence that SELinux in the `shell` domain cannot reach them.
