@@ -54,9 +54,35 @@ final class AdbClient implements AutoCloseable {
 
     AdbClient(File keyDirectory, int soTimeoutMs) throws Exception {
         privateKey = readPrivateKey(new File(keyDirectory, "adbkey"));
-        socket = new Socket();
-        socket.connect(new InetSocketAddress(
-                InetAddress.getByName("127.0.0.1"), 5555), 5000);
+        Socket connected = null;
+        Exception lastError = null;
+        long deadline = System.currentTimeMillis() + 10000;
+        while (System.currentTimeMillis() < deadline) {
+            Socket candidate = new Socket();
+            try {
+                candidate.connect(new InetSocketAddress(
+                        InetAddress.getByName("127.0.0.1"), 5555), 500);
+                connected = candidate;
+                break;
+            } catch (Exception error) {
+                lastError = error;
+                try {
+                    candidate.close();
+                } catch (Exception ignored) {
+                }
+                try {
+                    Thread.sleep(200);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw error;
+                }
+            }
+        }
+        if (connected == null) {
+            throw lastError != null ? lastError
+                    : new IllegalStateException("adbd loopback not reachable");
+        }
+        socket = connected;
         socket.setTcpNoDelay(true);
         socket.setSoTimeout(soTimeoutMs);
         input = new DataInputStream(socket.getInputStream());

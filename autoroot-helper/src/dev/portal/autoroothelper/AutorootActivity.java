@@ -136,7 +136,8 @@ public final class AutorootActivity extends Activity {
     }
 
     private SharedPreferences prefs() {
-        return getSharedPreferences(AutorootService.PREFS_NAME, MODE_PRIVATE);
+        return createDeviceProtectedStorageContext()
+                .getSharedPreferences(AutorootService.PREFS_NAME, MODE_PRIVATE);
     }
 
     private void sendAction(String action) {

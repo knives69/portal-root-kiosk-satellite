@@ -19,6 +19,7 @@ import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -167,6 +168,16 @@ public final class AutorootService extends Service {
     }
 
     private void runAutoroot() throws Exception {
+        // 1.20: the direct-boot receiver starts this service at
+        // LOCKED_BOOT_COMPLETED (~boot+19 s vs ~boot+30 s for
+        // BOOT_COMPLETED). If DE has no adbkey yet (first boot after a
+        // fresh stage/update: copy happens post-unlock), defer quietly
+        // so the later BOOT_COMPLETED delivery runs instead.
+        ensureDeviceProtectedKey();
+        if (keyDirOrNull() == null) {
+            Log.i(TAG, "adbkey unavailable before unlock; deferring to BOOT_COMPLETED");
+            return;
+        }
         // The stand-down notification follows the persisted budget
         // state on every service start, ahead of every early return
         // below: it is kept while stood down and cleared only when
@@ -244,7 +255,11 @@ public final class AutorootService extends Service {
             writeState(state);
             return;
         }
-        if (daemonServingRoot()) {
+        // Fast gate before the daemon-already-up path: daemonServingRoot()
+        // retries 3x with relayed-adbd attempts (~2.5 s on a fresh boot where
+        // the daemon cannot exist yet). A single local TCP probe is enough to
+        // decide whether trying it at all makes sense.
+        if ("listening".equals(daemonPortState()) && daemonServingRoot()) {
             // Daemon up but Shizuku not root yet (the provisioning
             // boot, or a session interrupted mid-handoff): finish the
             // handoff through the daemon, then stop it - with Shizuku
@@ -350,13 +365,20 @@ public final class AutorootService extends Service {
         // that follows (bugreportz ~43-60 s + base64 transfer + simpleperf)
         // costs ~100 s. Run it on its own thread during the guard wait and
         // join it right after.
+        // 1.19: memstart (bugreport+base64, ~85 s) and KASLR (simpleperf,
+        // ~2.5 s) are independent: run them in parallel so simpleperf no
+        // longer sits sequentially on the tail after the bugreport.
         final String[] discovered = new String[2];
+        final long[] discoveryMs = new long[2];
+        final long discoveryStartMs = System.currentTimeMillis();
         Thread discoveryThread = new Thread(() -> {
             try {
                 String ms = discoverMemstart();
                 discovered[0] = ms;
+                discoveryMs[0] = System.currentTimeMillis() - discoveryStartMs;
                 if (ms != null) {
                     discovered[1] = discoverKaslr(simpleperf, offsets);
+                    discoveryMs[1] = System.currentTimeMillis() - discoveryStartMs;
                 }
             } catch (Throwable error) {
                 Log.w(TAG, "discovery thread failed", error);
@@ -408,7 +430,9 @@ public final class AutorootService extends Service {
             rebootForCleanAttempt(attempts, maxAttempts);
             return;
         }
-        logFile("discovered kaslr=" + kaslr + " memstart=" + memstart);
+        logFile("discovered kaslr=" + kaslr + " memstart=" + memstart
+                + " memstart_ms=" + discoveryMs[0]
+                + " kaslr_ms=" + discoveryMs[1]);
         publishStatus("ATTEMPT", attempts, maxAttempts, "attempt running");
 
         shell("rm -f " + RESULT);
@@ -848,7 +872,7 @@ public final class AutorootService extends Service {
             streak = budget.incompleteStreak();
         } catch (Exception ignored) {
         }
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+        prefs().edit()
                 .putBoolean(PREF_STOOD_DOWN, stoodDown).apply();
         if (stoodDown) {
             postStandDownNotification(streak);
@@ -941,7 +965,7 @@ public final class AutorootService extends Service {
             found = state.getOrDefault(BuildGate.KEY_FOUND, "");
         } catch (Exception ignored) {
         }
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+        prefs().edit()
                 .putBoolean(PREF_BUILD_MISMATCH, stoodDown).apply();
         if (stoodDown) {
             postBuildGateNotification(found);
@@ -1024,7 +1048,7 @@ public final class AutorootService extends Service {
         }
         try {
             shell("touch " + DISABLE_FLAG);
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            prefs().edit()
                     .putBoolean(PREF_DISABLED, true).apply();
             publishStatus("STOPPED", lastAttempt, lastMax,
                     "autoroot off - rebooting to a clean state");
@@ -1057,7 +1081,7 @@ public final class AutorootService extends Service {
             } else {
                 shell("rm -f " + DISABLE_FLAG);
             }
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            prefs().edit()
                     .putBoolean(PREF_DISABLED, disabled).apply();
             logFile(disabled ? "disabled from UI" : "enabled from UI");
             if (!disabled) {
@@ -1075,7 +1099,7 @@ public final class AutorootService extends Service {
         try {
             boolean disabled = shell(
                     "test -f " + DISABLE_FLAG + " && echo yes").contains("yes");
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            prefs().edit()
                     .putBoolean(PREF_DISABLED, disabled).apply();
         } catch (Exception ignored) {
         }
@@ -1087,7 +1111,7 @@ public final class AutorootService extends Service {
         lastAttempt = attempt;
         lastMax = max;
         lastDetail = detail;
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+        prefs().edit()
                 .putString(PREF_PHASE, phase)
                 .putInt(PREF_ATTEMPT, attempt)
                 .putInt(PREF_MAX, max)
@@ -1190,6 +1214,69 @@ public final class AutorootService extends Service {
     }
 
     private String discoverMemstartOnce() {
+        // Fast path (1.19): dumpstate writes the uncompressed report to a .tmp
+        // next to the final .zip as it goes. The kernel-log line we need is in
+        // the first ~2.2 MB and is on disk after ~32 s, while the complete
+        // bugreport takes ~70-90 s. Run bugreportz in the background, poll the
+        // .tmp for the line, then stop the dumpstatez service (shell has ctl
+        // permission; verified) so the remaining ~50 s of dumpstate does not
+        // compete with the exploit. Falls back to the original blocking zip
+        // path if the fast path cannot obtain the line.
+        String fast = discoverMemstartFastOnce();
+        if (fast != null) {
+            return fast;
+        }
+        return discoverMemstartBlockingOnce();
+    }
+
+    private String discoverMemstartFastOnce() {
+        String script = ""
+                + "OUT=/data/local/tmp/portal-autoroot/bugreport.out; "
+                + "rm -f $OUT; "
+                + "bugreportz -p > $OUT 2>&1 & BP=$!; "
+                + "Z=; "
+                + "N=0; "
+                + "while [ -z \"$Z\" ] && [ $N -lt 150 ]; do "
+                + "Z=$(grep -m1 '^BEGIN:' $OUT 2>/dev/null | cut -d: -f2- | tr -d '\\r'); "
+                + "[ -n \"$Z\" ] || sleep 0.2; N=$((N+1)); done; "
+                + "T=${Z%.zip}.tmp; L=; N=0; "
+                + "while [ -z \"$L\" ] && [ -n \"$Z\" ] && [ $N -lt 600 ]; do "
+                + "if [ -f \"$T\" ]; then "
+                + "L=$(grep -a -m1 -E 'memory +: 0x[0-9a-fA-F]+ -' \"$T\" 2>/dev/null); "
+                + "fi; "
+                + "[ -n \"$L\" ] || sleep 0.2; N=$((N+1)); done; "
+                + "setprop ctl.stop dumpstatez 2>/dev/null; "
+                + "kill -9 $BP 2>/dev/null; "
+                + "if [ -n \"$Z\" ]; then rm -f \"$Z\" \"$T\" \"${Z%.zip}-dumpstate_log-\"* 2>/dev/null; fi; "
+                + "echo \"$L\"";
+        try {
+            String out = shell(script, 200000);
+            if (out == null) {
+                return null;
+            }
+            return memstartFromText(out);
+        } catch (Exception error) {
+            Log.w(TAG, "fast memstart discovery failed", error);
+            return null;
+        }
+    }
+
+    private String memstartFromText(String text) {
+        if (text == null) {
+            return null;
+        }
+        Matcher memMatch = Pattern.compile("memory\\s+: (0x[0-9a-fA-F]+) -")
+                .matcher(text);
+        if (!memMatch.find()) {
+            return null;
+        }
+        long virtualStart = Long.parseUnsignedLong(
+                memMatch.group(1).substring(2), 16);
+        long memstart = 0x80000000L - (virtualStart - 0xFFFFFFC000000000L);
+        return "0x" + Long.toHexString(memstart);
+    }
+
+    private String discoverMemstartBlockingOnce() {
         try {
             String out = shell("bugreportz -p", 200000);
             Matcher okMatch = Pattern.compile("OK:(\\S+\\.zip)").matcher(out);
@@ -1211,18 +1298,7 @@ public final class AutorootService extends Service {
                 byte[] zip = java.util.Base64.getMimeDecoder()
                         .decode(b64.replaceAll("\\s", ""));
                 String text = extractBugreportText(zip);
-                if (text == null) {
-                    return null;
-                }
-                Matcher memMatch = Pattern.compile("memory\\s+: (0x[0-9a-fA-F]+) -")
-                        .matcher(text);
-                if (!memMatch.find()) {
-                    return null;
-                }
-                long virtualStart = Long.parseUnsignedLong(
-                        memMatch.group(1).substring(2), 16);
-                long memstart = 0x80000000L - (virtualStart - 0xFFFFFFC000000000L);
-                return "0x" + Long.toHexString(memstart);
+                return memstartFromText(text);
             } finally {
                 shell("rm -f " + zipPath);
             }
@@ -1453,7 +1529,13 @@ public final class AutorootService extends Service {
     private void applyBootActions() {
         final String script = "/data/local/tmp/portal-autoroot/apply.sh";
         try {
-            String out = daemonRequest("EXEC sh " + script + " 2>/dev/null; echo rc=$?\n", 3);
+            // apply.sh takes 20-60 s depending on boot load; the default
+            // daemon timeout is 30 s and cut the reply (then retried the
+            // whole script through the relay) once landing moved earlier
+            // into the busier part of the boot. Give this request 120 s.
+            String out = daemonRequest(
+                    "EXEC sh " + script + " 2>/dev/null; echo rc=$?\n",
+                    3, 120000);
             String trimmed = out == null ? "null" : out.trim();
             Log.i(TAG, "boot actions: " + trimmed);
             logFile("boot actions " + trimmed);
@@ -1484,8 +1566,13 @@ public final class AutorootService extends Service {
 
     /** Sends one request line; returns response lines up to END. */
     private String daemonRequest(String request, int maxLines) throws Exception {
+        return daemonRequest(request, maxLines, 30000);
+    }
+
+    private String daemonRequest(String request, int maxLines,
+            int timeoutMs) throws Exception {
         try {
-            return daemonRequestDirect(request, maxLines);
+            return daemonRequestDirect(request, maxLines, timeoutMs);
         } catch (Exception direct) {
             // App-domain -> shell-domain TCP may be denied by SELinux on
             // Android 9 (untrusted_app connectto shell:tcp_socket). The
@@ -1515,12 +1602,12 @@ public final class AutorootService extends Service {
         }
     }
 
-    private String daemonRequestDirect(String request, int maxLines)
-            throws Exception {
+    private String daemonRequestDirect(String request, int maxLines,
+            int timeoutMs) throws Exception {
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(
                     InetAddress.getByName("127.0.0.1"), DAEMON_PORT), 3000);
-            socket.setSoTimeout(30000);
+            socket.setSoTimeout(timeoutMs);
             socket.getOutputStream().write(request.getBytes(StandardCharsets.UTF_8));
             socket.getOutputStream().flush();
             BufferedReader reader = new BufferedReader(new InputStreamReader(
@@ -1827,12 +1914,74 @@ public final class AutorootService extends Service {
         }
     }
 
+    /** Device-protected prefs: the service runs at LOCKED_BOOT_COMPLETED, before CE unlock. */
+    private SharedPreferences prefs() {
+        return createDeviceProtectedStorageContext()
+                .getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+    }
+
+    /** Directory holding the staged adbkey: DE first (available while locked), CE fallback. */
+    private File keyDirOrNull() {
+        File de = createDeviceProtectedStorageContext().getFilesDir();
+        if (new File(de, "adbkey").canRead()) {
+            return de;
+        }
+        File ce = getFilesDir();
+        if (new File(ce, "adbkey").canRead()) {
+            return ce;
+        }
+        return null;
+    }
+
+    /** One-time copy of the CE adbkey into device-protected storage (post-unlock boots). */
+    private void ensureDeviceProtectedKey() {
+        try {
+            File de = createDeviceProtectedStorageContext().getFilesDir();
+            if (new File(de, "adbkey").canRead()) {
+                return;
+            }
+            File ce = getFilesDir();
+            File src = new File(ce, "adbkey");
+            if (!src.canRead()) {
+                return;
+            }
+            if (!de.exists() && !de.mkdirs()) {
+                return;
+            }
+            for (String name : new String[] {"adbkey", "adbkey.pub"}) {
+                File from = new File(ce, name);
+                if (!from.canRead()) {
+                    continue;
+                }
+                File to = new File(de, name);
+                try (java.io.FileInputStream in = new java.io.FileInputStream(from);
+                     java.io.FileOutputStream out = new java.io.FileOutputStream(to)) {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                    }
+                }
+                to.setReadable(false, false);
+                to.setReadable(true, true);
+                to.setWritable(false, false);
+            }
+            Log.i(TAG, "adbkey copied to device-protected storage");
+        } catch (Exception error) {
+            Log.w(TAG, "adbkey device-protected copy failed", error);
+        }
+    }
+
     private String shell(String command) throws Exception {
         return shell(command, 15000);
     }
 
     private String shell(String command, int soTimeoutMs) throws Exception {
-        try (AdbClient client = new AdbClient(getFilesDir(), soTimeoutMs)) {
+        File keyDir = keyDirOrNull();
+        if (keyDir == null) {
+            throw new IllegalStateException("adbkey unavailable");
+        }
+        try (AdbClient client = new AdbClient(keyDir, soTimeoutMs)) {
             client.connect();
             return client.shell(command);
         }
@@ -1846,7 +1995,11 @@ public final class AutorootService extends Service {
      * used here on purpose as the kill mechanism.
      */
     private String shellTracked(String command, int soTimeoutMs) throws Exception {
-        AdbClient client = new AdbClient(getFilesDir(), soTimeoutMs);
+        File keyDir = keyDirOrNull();
+        if (keyDir == null) {
+            throw new IllegalStateException("adbkey unavailable");
+        }
+        AdbClient client = new AdbClient(keyDir, soTimeoutMs);
         activeClient = client;
         try {
             client.connect();
