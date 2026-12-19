@@ -182,6 +182,9 @@ public final class AutorootService extends Service {
             return;
         }
         publishStatus("WORKING", lastAttempt, lastMax, "checking");
+        // Seguridad: si un intento anterior murió (panick) con el appop en ignore,
+        // la cámara queda cerrada. Restaurar SIEMPRE al arrancar el servicio.
+        setCameraQuiet(false);
         String bootId = shell("cat /proc/sys/kernel/random/boot_id").trim();
         Map<String, String> conf = readKeyValues(CONF);
         // Per-boot build gate (2026-11-22): before any rooting
@@ -422,7 +425,12 @@ public final class AutorootService extends Service {
         // and only while the root daemon is known-absent (see
         // AttemptWatchdog).
         long attemptLogOffset = attemptLogSize();
-        runAttemptWithWatchdog(kaslr, memstart, attempts, attemptLogOffset);
+        setCameraQuiet(true);
+        try {
+            runAttemptWithWatchdog(kaslr, memstart, attempts, attemptLogOffset);
+        } finally {
+            setCameraQuiet(false);
+        }
         if (stopRequested) {
             logFile("stopped by user");
             completeBudgetAttempt(state, budget);
@@ -1755,6 +1763,25 @@ public final class AutorootService extends Service {
     }
 
     // ---- plumbing -----------------------------------------------------
+
+    // Camera quiet during the attempt (2026-12-19). Presence (aiservice + camera)
+    // adds CPU/ashmem load in exactly the window where the exploit lands, and the
+    // landing failed more often with someone in front of the device. `appops CAMERA
+    // ignore` closes the camera (CameraService disconnects the client) and `allow`
+    // reopens it; both verified from the adb shell channel (uid 2000) in <=4 s, with
+    // aiservice pid unchanged. Restored in a finally + at service start (a panic
+    // mid-attempt can leave the op ignored).
+    private static final String CAMERA_QUIET_CMD =
+            "appops set com.facebook.portal.aiservice CAMERA ";
+
+    private void setCameraQuiet(boolean quiet) {
+        try {
+            shell(CAMERA_QUIET_CMD + (quiet ? "ignore" : "allow"));
+            logFile("camera_quiet=" + (quiet ? "1" : "0"));
+        } catch (Exception e) {
+            Log.w(TAG, "camera quiet failed", e);
+        }
+    }
 
     private String shell(String command) throws Exception {
         return shell(command, 15000);
