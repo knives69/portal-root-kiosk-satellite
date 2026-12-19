@@ -345,6 +345,24 @@ public final class AutorootService extends Service {
         // counted and before the failure budget's in-progress mark
         // is written, so a stop during the wait leaves both
         // untouched.
+        // Overlap discovery with the boot-age guard (2026-12-19): the guard
+        // mostly sleeps (up to ~27 s at service start), while the discovery
+        // that follows (bugreportz ~43-60 s + base64 transfer + simpleperf)
+        // costs ~100 s. Run it on its own thread during the guard wait and
+        // join it right after.
+        final String[] discovered = new String[2];
+        Thread discoveryThread = new Thread(() -> {
+            try {
+                String ms = discoverMemstart();
+                discovered[0] = ms;
+                if (ms != null) {
+                    discovered[1] = discoverKaslr(simpleperf, offsets);
+                }
+            } catch (Throwable error) {
+                Log.w(TAG, "discovery thread failed", error);
+            }
+        }, "portal-autoroot-discovery");
+        discoveryThread.start();
         if (!waitForBootFlushWindow()) {
             logFile("stopped by user during wifi flush guard");
             return;
@@ -370,8 +388,13 @@ public final class AutorootService extends Service {
         publishStatus("ATTEMPT", attempts, maxAttempts, "discovering addresses");
         showStatusUi();
 
-        String memstart = discoverMemstart();
-        String kaslr = memstart == null ? null : discoverKaslr(simpleperf, offsets);
+        try {
+            discoveryThread.join();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        String memstart = discovered[0];
+        String kaslr = discovered[1];
         if (stopRequested) {
             logFile("stopped by user");
             completeBudgetAttempt(state, budget);
